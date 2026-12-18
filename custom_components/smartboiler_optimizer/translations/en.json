@@ -78,7 +78,8 @@
         "title": "SmartBoiler Optimizer",
         "menu_options": {
           "settings": "Settings",
-          "runs": "Maintenance: clear heat-up runs"
+          "runs": "Maintenance: clear heat-up runs",
+          "learned": "Maintenance: clear learned table"
         }
       },
       "settings": {
@@ -172,12 +173,21 @@
         "data": {
           "confirm_reset_runs": "Yes, I want to clear all heat-up runs"
         }
+      },
+      "learned": {
+        "title": "Clear learned table",
+        "description": "You are about to clear the learned tables: {rate} measured temperature bands for the heat-up rate and {outdoor} bands for the outdoor-temperature factor. The defaults apply again (0.26 °C/min and factor 1.0). The heat-up runs and COP history are kept. This cannot be undone.",
+        "data": {
+          "confirm_reset_learned": "Yes, I want to clear the learned table"
+        }
       }
     },
     "abort": {
       "runs_cleared": "The heat-up runs have been cleared. The learned heat-up rate is kept.",
       "runs_kept": "Nothing was cleared; the heat-up runs are kept.",
-      "not_loaded": "The integration is not loaded. Try again later."
+      "not_loaded": "The integration is not loaded. Try again later.",
+      "learned_cleared": "The learned table has been cleared. The defaults apply again.",
+      "learned_kept": "Nothing was cleared; the learned table is kept."
     },
     "error": {
       "too_few_points": "Enter at least two rows; otherwise there is nothing to interpolate.",
