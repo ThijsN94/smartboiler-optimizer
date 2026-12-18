@@ -12,7 +12,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.event import async_track_point_in_time
+from homeassistant.helpers.event import async_call_later, async_track_point_in_time
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
@@ -48,6 +48,7 @@ from .const import (
     NEUTRAL_COP,
     CONF_WEATHER_ENTITY,
     COP_TABLE,
+    DEFAULT_BACKUP_MODE,
     DEFAULT_BOILER_CAPACITY_LITERS,
     DEFAULT_BOILER_HEATING_STATES,
     DEFAULT_BOILER_MODE_OFF,
@@ -55,14 +56,16 @@ from .const import (
     DEFAULT_BOILER_TARGET_TEMP,
     DEFAULT_OUTDOOR_TEMP,
     DEFAULT_USE_MEASURED_COP,
-    BOILER_MARGIN_MINUTES,
+    BOILER_MAX_RUN_MINUTES,
     BOILER_MIN_MINUTES,
     DEFAULT_RATE,
     DOMAIN,
     DRAW_OFF_DROP_C,
     MAX_METER_DELTA_KWH,
+    UNAVAILABLE_GRACE_MINUTES,
     MAX_RUNS,
     PROBE_HOLD_WARN_MINUTES,
+    RATE_BACKUP_MIN_SAMPLES,
     RATE_BAND_C,
     RATE_SAMPLE_KEEP,
     RATE_SAMPLE_MAX_C_PER_H,
@@ -80,7 +83,6 @@ _LOGGER = logging.getLogger(__name__)
 PRICE_DIVISOR = 10_000_000
 PRICE_PLAUSIBLE_MIN_EUR = 0.01
 PRICE_PLAUSIBLE_MAX_EUR = 2.00
-SWITCH_THRESHOLD = 0.05
 def _heating_states(cfg: dict[str, Any]) -> tuple[str, ...]:
     """Statussen van de boilerstatus-sensor die betekenen dat de boiler verwarmt."""
     value = cfg.get(CONF_BOILER_HEATING_STATES)
@@ -91,10 +93,47 @@ def _heating_states(cfg: dict[str, Any]) -> tuple[str, ...]:
     return tuple(states or DEFAULT_BOILER_HEATING_STATES)
 
 RATE_MAX = 0.6
+# De boiler stopt op zijn eigen thermostaat; het gemiddelde van de probes eindigt dan
+# net onder het ingestelde doel. Het model rekent daarom naar de eindtemperatuur
+# waarop recente runs echt stopten, zodat de langzame laatste graad niet meetelt.
+EFFECTIVE_TARGET_RUNS = 5
+EFFECTIVE_TARGET_MIN_RUNS = 3
+EFFECTIVE_TARGET_WINDOW_C = 3.0
+# Voorspelling tegen werkelijkheid: de planning reserveert de duur maal de P80 van
+# (werkelijke duur / voorspelde duur) over de laatste runs, begrensd tussen 1,0 en PLAN_MARGIN_MAX.
+STATS_RUNS = 20
+PLAN_MARGIN_MIN_RUNS = 5
+PLAN_MARGIN_MAX = 1.5
+PREDICTION_MAX_AGE_MINUTES = 30
+# Een run met een veel lagere COP dan recente runs (tapwater, ontdooien) leert niet mee.
+OUTLIER_BASELINE_RUNS = 10
+OUTLIER_MIN_RUNS = 3
+OUTLIER_COP_FACTOR = 1.5
+OUTLIER_COP_FACTOR_LOOSE = 2.0
+# Terugval voor het spoor "toegestaan" zolang het te weinig metingen heeft: de mediaan van
+# 7 backup-runs (0,303 °C/min) tegen 11 runs met alleen de warmtepomp (0,195 °C/min).
+BACKUP_FALLBACK_FACTOR = 1.55
+# Gemeten COP: de tabel geeft het verloop met de buitentemperatuur, de runs geven het niveau.
+# COP(T) = tabel(T) x factor, met de factor als mediaan van (gemeten COP / tabel-COP) over de
+# laatste COP_CAL_RUNS runs met dezelfde backupstand. Een run met een kleine stijging weegt niet mee: de
+# laatste graden kosten het meeste, dus de COP van een run hangt sterk van zijn grootte af.
+COP_CAL_RUNS = 20
+COP_CAL_MIN_RUNS = 3
+COP_CAL_MIN_RISE_C = 12.0
+COP_CAL_FACTOR_MIN = 0.3
+COP_CAL_FACTOR_MAX = 1.5
+# Verhouding COP met backup / alleen warmtepomp, uit 7 runs met backup en 14 zonder
+# (0,55 en 0,74 van de tabel), als er voor een stand nog te weinig runs zijn.
+BACKUP_COP_RATIO = 0.75
+OUTLIER_MIN_RISE_C = 12.0
 REF_OUTDOOR_C = 10.0
 OUTDOOR_FACTOR_MIN = 0.5
 OUTDOOR_FACTOR_MAX = 2.0
 DEFAULT_BOILER_TEMP_C = 40.0
+# Een Zigbee-relais kan een schakelcommando missen zonder foutmelding. Daarom wordt
+# het terugschakelen aan het eind van de run kort gecontroleerd en zo nodig herhaald.
+BACKUP_SWITCH_CHECK_SECONDS = 5
+BACKUP_SWITCH_RETRIES = 3
 
 
 def _interpolate(points: list[tuple[float, float]], x: float) -> float:
@@ -108,33 +147,24 @@ def _interpolate(points: list[tuple[float, float]], x: float) -> float:
     return points[-1][1]
 
 
-def _quadratic_fit(points: list[tuple[float, float]]) -> tuple[float, float, float] | None:
-    sums = [sum(x**k for x, _ in points) for k in range(5)]
-    moments = [sum((x**k) * y for x, y in points) for k in range(3)]
-    matrix = [
-        [sums[4], sums[3], sums[2]],
-        [sums[3], sums[2], sums[1]],
-        [sums[2], sums[1], sums[0]],
-    ]
-    rhs = [moments[2], moments[1], moments[0]]
+def _monotone_rate_fit(points: list[tuple[float, float, int]]) -> list[tuple[float, float]]:
+    """Niet-stijgende fit door gemeten banden, gewogen naar het aantal metingen.
 
-    def det(m: list[list[float]]) -> float:
-        return (
-            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-        )
-
-    base = det(matrix)
-    if abs(base) < 1e-12:
-        return None
-    coeffs = []
-    for col in range(3):
-        replaced = [row[:] for row in matrix]
-        for r in range(3):
-            replaced[r][col] = rhs[r]
-        coeffs.append(det(replaced) / base)
-    return coeffs[0], coeffs[1], coeffs[2]
+    Pool-adjacent-violators voegt opeenvolgende banden samen waarvan de
+    snelheid stijgt. Het resultaat is een stuksgewijs lineaire dalende curve.
+    """
+    blocks: list[list[float]] = []
+    for x, y, n in sorted(points):
+        weight = max(1, n)
+        blocks.append([x * weight, y * weight, float(weight)])
+        while len(blocks) >= 2:
+            left, right = blocks[-2], blocks[-1]
+            if left[1] / left[2] >= right[1] / right[2]:
+                break
+            blocks[-2:] = [
+                [left[0] + right[0], left[1] + right[1], left[2] + right[2]]
+            ]
+    return [(block[0] / block[2], block[1] / block[2]) for block in blocks]
 
 
 def _to_datetime(value: Any) -> datetime | None:
@@ -232,6 +262,32 @@ def _series(state: State | None, attribute: str) -> list[tuple[datetime, float]]
     return sorted(result)
 
 
+def _solar_series(state: State | None) -> list[tuple[datetime, float]]:
+    """Zonneforecast uit een `watts`-dict (Forecast.Solar, Open-Meteo) of een Helios-lijst.
+
+    Helios Forecast levert geen `watts`-dict maar een `forecast`-lijst met objecten
+    `{datetime, watts, p10, p90}`. Beide vormen worden hier ondersteund; de oude
+    structuur houdt voorrang zodat bestaande configuraties ongewijzigd blijven werken.
+    """
+    if state is None:
+        return []
+    watts = state.attributes.get("watts")
+    if isinstance(watts, dict):
+        return _series(state, "watts")
+    points = state.attributes.get("forecast")
+    if not isinstance(points, list):
+        return []
+    result = []
+    for item in points:
+        if not isinstance(item, dict):
+            continue
+        ts = _to_datetime(item.get("datetime"))
+        number = _to_float(item.get("watts"))
+        if ts is not None and number is not None:
+            result.append((ts, number))
+    return sorted(result)
+
+
 def _series_value_at(series: list[tuple[datetime, float]], when: datetime, default: float) -> float:
     value = default
     for ts, number in series:
@@ -315,7 +371,12 @@ def _estimate_cop(outdoor_temp: float, table: list[tuple[float, float]] | None =
 
 
 def _measured_cop(runs: list[dict[str, Any]], outdoor_temp: float | None) -> float | None:
-    """Bereken de gemeten COP uit de 5 runs met de dichtstbijzijnde buitentemperatuur."""
+    """Oude methode, niet meer in gebruik: het gemiddelde van de 5 runs met de dichtstbijzijnde buitentemperatuur.
+
+    Alle runs liggen meestal binnen een paar graden, dus dit gaf bijna overal dezelfde COP en
+    het gebruikte de COP die bij de toen ingestelde inhoud was opgeslagen. Vervangen door
+    _cop_calibration; de functie blijft bestaan voor bestaande tests.
+    """
     if not runs:
         return None
     valid = [r for r in runs if r.get("cop") is not None and r.get("outdoor") is not None]
@@ -324,6 +385,105 @@ def _measured_cop(runs: list[dict[str, Any]], outdoor_temp: float | None) -> flo
     reference = outdoor_temp if outdoor_temp is not None else 7.0
     nearest = sorted(valid, key=lambda run: abs(run["outdoor"] - reference))[:5]
     return round(sum(run["cop"] for run in nearest) / len(nearest), 2)
+
+
+def _percentile(values: list[float], fraction: float) -> float:
+    ordered = sorted(values)
+    position = fraction * (len(ordered) - 1)
+    low = math.floor(position)
+    high = math.ceil(position)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+def _prediction_stats(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Hoe goed de voorspelde duur bij de start van een run klopte.
+
+    De verhouding is werkelijke / voorspelde duur (1,0 = precies goed, boven 1,0 duurde
+    de run langer). Onderbroken runs (eindtemperatuur ver onder het doel) en uitschieters
+    tellen niet mee, anders zouden tapwater en afgebroken runs de marge opblazen.
+    """
+    ratios: list[float] = []
+    for run in runs[-STATS_RUNS:]:
+        predicted = run.get("predicted_minutes")
+        actual = run.get("minutes")
+        if not predicted or predicted <= 0 or not actual or run.get("outlier"):
+            continue
+        target = run.get("predicted_target")
+        end_temp = run.get("end_temp")
+        if target is not None and end_temp is not None and end_temp < target - 1.5:
+            continue
+        ratios.append(actual / predicted)
+    if not ratios:
+        return {"runs": 0, "mediaan": None, "p80": None, "laatste": None, "gem_afwijking_pct": None}
+    return {
+        "runs": len(ratios),
+        "mediaan": round(median(ratios), 2),
+        "p80": round(_percentile(ratios, 0.8), 2),
+        "laatste": round(ratios[-1], 2),
+        "gem_afwijking_pct": round(100 * sum(abs(r - 1) for r in ratios) / len(ratios)),
+    }
+
+
+def _run_rise(run: dict[str, Any]) -> float | None:
+    """Temperatuurstijging van een run in °C. Oude runs bewaren alleen snelheid x minuten."""
+    rise = run.get("thermal_rise")
+    if rise is None:
+        rate, minutes = run.get("rate"), run.get("minutes")
+        if rate is None or not minutes:
+            return None
+        rise = rate * minutes
+    return float(rise) if rise > 0 else None
+
+
+def _run_cop(run: dict[str, Any], liters: float) -> float | None:
+    """COP van een run, bij het lezen berekend met de huidige inhoud van de boiler.
+
+    De COP staat niet vast in de run: de opgeslagen waarde hing af van de inhoud op het
+    moment van de run. Uit stijging en stroomverbruik volgt hij met elke inhoud opnieuw,
+    dus een gecorrigeerde instelling herstelt ook de oude runs.
+    """
+    kwh = run.get("electrical_kwh")
+    rise = _run_rise(run)
+    if not kwh or kwh <= 0 or rise is None:
+        return None
+    return liters * 0.001163 * rise / kwh
+
+
+def _is_cop_outlier(
+    cop: float | None,
+    runs: list[dict[str, Any]],
+    backup_blocked: bool | None,
+    liters: float,
+    rise: float | None = None,
+) -> bool:
+    """Is deze run veel minder efficiënt dan recente runs met dezelfde backupstand?
+
+    Zonder genoeg runs met dezelfde stand telt een ruimere drempel tegen alle recente
+    runs. Zijn de twee vorige runs ook uitschieters, dan is het geen uitschieter maar
+    een andere situatie, en leert de run gewoon mee. Een run met een kleine stijging is
+    nooit een uitschieter: zijn COP is van nature lager, en dit zijn juist de metingen
+    in de hoogste temperatuurbanden.
+    """
+    if cop is None or (rise is not None and rise < OUTLIER_MIN_RISE_C):
+        return False
+    recent = runs[-OUTLIER_BASELINE_RUNS:]
+    if len(recent) >= 2 and all(run.get("outlier") for run in recent[-2:]):
+        return False
+    valid = [
+        run
+        for run in recent
+        if not run.get("outlier")
+        and (_run_rise(run) or 0.0) >= OUTLIER_MIN_RISE_C
+        and _run_cop(run, liters) is not None
+    ]
+    same = [_run_cop(run, liters) for run in valid if run.get("backup_blocked") == backup_blocked]
+    factor = OUTLIER_COP_FACTOR
+    if len(same) < OUTLIER_MIN_RUNS:
+        same = [_run_cop(run, liters) for run in valid]
+        factor = OUTLIER_COP_FACTOR_LOOSE
+    if len(same) < OUTLIER_MIN_RUNS:
+        return False
+    return cop < median(same) / factor
 
 
 def _plan_to_storage(plan: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -385,9 +545,17 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cfg = entry.options or entry.data
         self._cop_table = _normalise_cop_table(cfg.get(CONF_COP_TABLE))
         self._store: Store = Store(hass, STORAGE_VERSION, f"{DOMAIN}_{entry.entry_id}_runs")
+        # Kwartierhistorie voor het verwachting-attribuut: de waarden van afgeronde
+        # kwartieren, zodat de grafiek van deadline-24u tot deadline doorloopt.
+        self._quarter_store: Store = Store(
+            hass, STORAGE_VERSION, f"{DOMAIN}_{entry.entry_id}_quarters"
+        )
+        self._quarter_history: dict[str, dict[str, Any]] = {}
+        self._quarters_loaded = False
         self._runs: list[dict[str, Any]] = []
         self._loaded = False
         self._last_kwh: float | None = None
+        self._status_unavailable_since: datetime | None = None
         self._run: dict[str, Any] | None = None
         self._thermal_ref_temp: float | None = None
         self._probe_last: dict[str, float] = {}
@@ -400,18 +568,87 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._cancel_start: CALLBACK_TYPE | None = None
         self._heating_seen = False
         self._backup_changed = False
+        self._backup_retries = 0
+        self._cancel_backup_check_handle: CALLBACK_TYPE | None = None
         self._rate_table: dict[str, dict[str, float]] = {}
+        # Twee extra sporen naast de gecombineerde tabel: de backup-schakelaar
+        # aan (bijverwarming geblokkeerd) en uit (bijverwarming toegestaan).
+        self._rate_table_blocked: dict[str, dict[str, float]] = {}
+        self._rate_table_allowed: dict[str, dict[str, float]] = {}
         self._outdoor_table: dict[str, dict[str, float]] = {}
         self._boiler_mode_on: str = "heat_pump"
         self._boiler_mode_off: str = "eco"
+        self._last_prediction: dict[str, Any] | None = None
         self._boiler_capacity_liters: float = float(
             cfg.get(CONF_BOILER_CAPACITY_LITERS, DEFAULT_BOILER_CAPACITY_LITERS)
         )
         entry.async_on_unload(self._cancel_scheduled_start)
+        entry.async_on_unload(self._cancel_backup_check)
 
     def get_measured_cop(self, outdoor_temp: float | None) -> float | None:
-        """Geef de gemeten COP uit de opgeslagen runs."""
-        return _measured_cop(self._runs, outdoor_temp)
+        """De gekalibreerde COP bij deze buitentemperatuur, of None zonder bruikbare runs."""
+        info = self.cop_info(outdoor_temp)
+        return info["cop"] if info["factor"] is not None else None
+
+    def _run_backup_state(self, run: dict[str, Any]) -> bool | None:
+        """Backupstand van een run: gemeten, en voor oude runs afgeleid uit de buitentemperatuur."""
+        if run.get("backup_blocked") is not None:
+            return bool(run["backup_blocked"])
+        return self._backup_blocked_expected(run.get("outdoor"))
+
+    def _cop_calibration(self, backup_blocked: bool | None) -> tuple[float | None, int, bool]:
+        """Factor (gemeten COP / tabel-COP) voor een backupstand: (factor, aantal runs, afgeleid)."""
+        liters = self._boiler_capacity_liters
+        ratios: dict[bool | None, list[float]] = {True: [], False: [], None: []}
+        for run in self._runs:
+            if run.get("outlier") or run.get("outdoor") is None:
+                continue
+            if (_run_rise(run) or 0.0) < COP_CAL_MIN_RISE_C:
+                continue
+            cop = _run_cop(run, liters)
+            if cop is None:
+                continue
+            table = _estimate_cop(float(run["outdoor"]), self._cop_table)
+            ratios[self._run_backup_state(run)].append(cop / table)
+        # De laatste runs per stand, niet in totaal: een reeks warme dagen mag de koude
+        # runs met backup niet uit het venster schuiven.
+        ratios = {state: values[-COP_CAL_RUNS:] for state, values in ratios.items()}
+
+        def pick(values: list[float]) -> float | None:
+            return median(values) if len(values) >= COP_CAL_MIN_RUNS else None
+
+        derived = False
+        if backup_blocked is None:
+            values = ratios[True] + ratios[False] + ratios[None]
+            factor, count = pick(values), len(values)
+        else:
+            factor, count = pick(ratios[backup_blocked]), len(ratios[backup_blocked])
+            if factor is None:
+                other = pick(ratios[not backup_blocked])
+                if other is not None:
+                    # Nog geen eigen runs voor deze stand: de andere stand, met de gemeten verhouding.
+                    factor = other * (BACKUP_COP_RATIO if backup_blocked is False else 1 / BACKUP_COP_RATIO)
+                    derived = True
+        if factor is not None:
+            factor = min(COP_CAL_FACTOR_MAX, max(COP_CAL_FACTOR_MIN, factor))
+        return factor, count, derived
+
+    def cop_info(self, outdoor_temp: float | None) -> dict[str, Any]:
+        """De COP bij een buitentemperatuur, met hoe hij tot stand komt (voor de sensor)."""
+        temp = outdoor_temp if outdoor_temp is not None else DEFAULT_OUTDOOR_TEMP
+        table = _estimate_cop(temp, self._cop_table)
+        state = self._backup_blocked_expected(temp)
+        factor, count, derived = self._cop_calibration(state)
+        return {
+            "cop": round(table * factor, 2) if factor is not None else round(table, 2),
+            "tabel_cop": round(table, 2),
+            "factor": round(factor, 3) if factor is not None else None,
+            "runs": count,
+            "afgeleid": derived,
+            "backup_stand": (
+                "geblokkeerd" if state is True else "toegestaan" if state is False else None
+            ),
+        }
 
     @staticmethod
     def _price_term(price: float, cfg: dict[str, Any]) -> float:
@@ -419,16 +656,18 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return price if cfg.get(CONF_USE_PRICE, True) else 1.0
 
     def _get_cop(self, outdoor_temp: float | None) -> float:
-        """Bepaal de COP: eerst gemeten uit runs (indien ingeschakeld), anders de geschatte formule."""
-        use_measured = self.config.get(CONF_USE_MEASURED_COP, DEFAULT_USE_MEASURED_COP)
-        if use_measured:
-            measured = _measured_cop(self._runs, outdoor_temp)
-            if measured is not None:
-                return measured
-        return _estimate_cop(
-            outdoor_temp if outdoor_temp is not None else DEFAULT_OUTDOOR_TEMP,
-            self._cop_table,
-        )
+        """De COP van de tabel, gekalibreerd op de gemeten runs als dat is ingeschakeld.
+
+        De tabel bepaalt het verloop met de buitentemperatuur, de runs het niveau. Zonder
+        drie bruikbare runs voor de verwachte backupstand blijft het de tabel zelf.
+        """
+        temp = outdoor_temp if outdoor_temp is not None else DEFAULT_OUTDOOR_TEMP
+        table = _estimate_cop(temp, self._cop_table)
+        if self.config.get(CONF_USE_MEASURED_COP, DEFAULT_USE_MEASURED_COP):
+            factor, _, _ = self._cop_calibration(self._backup_blocked_expected(temp))
+            if factor is not None:
+                return table * factor
+        return table
 
     @property
     def config(self) -> dict[str, Any]:
@@ -449,9 +688,8 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._boiler_end = _to_datetime(stored.get("boiler_end"))
             self._boiler_mode_on = cfg.get(CONF_BOILER_MODE_ON, DEFAULT_BOILER_MODE_ON)
             self._boiler_mode_off = cfg.get(CONF_BOILER_MODE_OFF, DEFAULT_BOILER_MODE_OFF)
-            self._rate_table = stored.get("boiler_rate_table") or {}
-            self._outdoor_table = stored.get("outdoor_factor_table") or {}
-            self._probe_last = stored.get("probe_last") or {}
+            replay_runs = self._load_learning(stored)
+            self._probe_last = {}
             self._run = _run_from_storage(stored.get("run"))
             self._last_kwh = stored.get("last_kwh")
             self._thermal_ref_temp = stored.get("thermal_ref_temp")
@@ -461,11 +699,20 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._draw_off = bool(stored.get("draw_off", False))
             self._heating_seen = bool(stored.get("heating_seen", False))
             self._backup_changed = bool(stored.get("backup_changed", False))
-            if not self._rate_table:
+            if replay_runs:
                 for run in self._runs:
                     if run.get("boiler") is not None and run.get("outdoor") is not None:
                         self._learn_rate(run["boiler"], run["outdoor"], run["rate"])
             self._loaded = True
+
+        if not self._quarters_loaded:
+            stored_quarters = await self._quarter_store.async_load() or {}
+            self._quarter_history = {
+                row["t"]: row
+                for row in stored_quarters.get("rows", [])
+                if isinstance(row, dict) and row.get("t")
+            }
+            self._quarters_loaded = True
 
         price_state = self._state(CONF_PRICE_ENTITY)
         prices = _price_forecast(price_state)
@@ -477,12 +724,40 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
 
         boiler_mean, boiler_target = self._boiler_temperatures()
+
+        # Run-detection: de boilerstatus is leidend, niet alleen de meter. Bij
+        # een onbeschikbare status (defrost of een time-out van de koppeling)
+        # houden we een lopende run 5 minuten open voordat we hem afronden.
+        boiler_entity_id = cfg.get(CONF_BOILER_ENTITY)
+        boiler_state = self.hass.states.get(boiler_entity_id) if boiler_entity_id else None
+        boiler_is_on = boiler_state is not None and boiler_state.state in ("heat_pump", "performance")
+
+        status_entity = cfg.get(CONF_BOILER_STATUS_ENTITY)
+        status_state = None
+        if status_entity:
+            status_state = self.hass.states.get(status_entity)
+            status = status_state.state if status_state else STATE_UNKNOWN
+        else:
+            status = STATE_UNAVAILABLE
+
+        if status_entity and status not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            heating: bool | None = status in _heating_states(cfg)
+        elif not status_entity and boiler_state is not None and boiler_state.state not in (
+            STATE_UNAVAILABLE,
+            STATE_UNKNOWN,
+        ):
+            heating = boiler_is_on
+        else:
+            heating = None
+
+        hold_run = self._run_status(now, heating)
         self._track_run(
             now,
             _state_float(self._state(CONF_BOILER_ENERGY_ENTITY)),
             boiler_mean,
             outdoor_temp,
             temps,
+            hold_run,
         )
 
         # _boiler_temperatures houdt bij een dropout de laatste probewaarde vast en
@@ -511,26 +786,35 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Actuele buitentemperatuur voor beslissingen (backup-switch, gemeten COP):
         # de voorspelling, met de sensor als terugval.
         outdoor_now = self._outdoor_now(temps, now, outdoor_temp)
-        duration_raw = self._heatup_minutes(start_temp, boiler_target_for_duration, rate_outdoor)
+        # De leertabel houdt sinds deze versie twee sporen bij: met de
+        # backup-schakelaar aan (bijverwarming geblokkeerd) en uit (toegestaan).
+        # Tijdens een run is de werkelijke schakelaarstand leidend; daarbuiten
+        # voorspelt de drempel welke stand bij het blok hoort.
+        backup_blocked, backup_source = self._backup_estimate_state(rate_outdoor, cfg)
+        boiler_target_effective = self._effective_target(boiler_target_for_duration, backup_blocked)
+        duration_raw = self._heatup_minutes(
+            start_temp, boiler_target_effective, rate_outdoor, backup_blocked
+        )
 
-        # De planning reserveert minimaal BOILER_MIN_MINUTES, de sensor toont de echte duur
-        duration = max(BOILER_MIN_MINUTES, duration_raw)
+        # Voorspelling vastleggen voor de volgende run; tijdens een run is de resterende duur
+        # korter dan de volledige en dus niet vergelijkbaar met de werkelijke runduur.
+        if self._run is None:
+            self._last_prediction = {
+                "minutes": duration_raw,
+                "target": boiler_target_effective,
+                "at": now,
+            }
+        # De planning reserveert de duur maal de P80 van de historische afwijking (nooit
+        # minder dan de berekende duur), de sensor toont de berekende duur zelf.
+        prediction_stats = _prediction_stats(self._runs)
+        plan_margin = 1.0
+        if prediction_stats["runs"] >= PLAN_MARGIN_MIN_RUNS and prediction_stats["p80"]:
+            plan_margin = min(PLAN_MARGIN_MAX, max(1.0, prediction_stats["p80"]))
+        duration = max(BOILER_MIN_MINUTES, duration_raw * plan_margin)
 
         plan = self._current_plan(prices, solar, temps, outdoor_temp, now, duration)
         boiler = plan["slot"] if plan else None
         planned_minutes = plan["minutes"] if plan else None
-
-        boiler_entity_id = self.config.get(CONF_BOILER_ENTITY)
-        boiler_state = self.hass.states.get(boiler_entity_id) if boiler_entity_id else None
-        boiler_is_on = boiler_state is not None and boiler_state.state in ("heat_pump", "performance")
-
-        status_entity = cfg.get(CONF_BOILER_STATUS_ENTITY)
-        status_state = None
-        if status_entity:
-            status_state = self.hass.states.get(status_entity)
-            status = status_state.state if status_state else STATE_UNKNOWN
-        else:
-            status = STATE_UNAVAILABLE
 
         if status_entity:
             boiler_is_warming = (
@@ -574,29 +858,50 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # blijft de schakelaar dus met rust (andere automatiseringen kunnen hem gebruiken).
         if self._boiler_end is not None:
             await self._control_backup_switch(outdoor_now, cfg)
+        elif self._backup_changed:
+            # De run is klaar, maar het terugschakelen is nog niet bevestigd.
+            await self._finish_backup(cfg)
         self._schedule_start(boiler["start"] if boiler else None)
 
         reference = [start for start, _ in prices]
         timeline = self._timeline(prices, solar, temps, outdoor_temp, now, {r["tijd"] for r in blok})
-        tomorrow_start = self._tomorrow_plan(prices, solar, temps, outdoor_temp, now, duration)
+        self._remember_quarters(timeline, now)
+        tomorrow = self._tomorrow_plan(prices, solar, temps, outdoor_temp, now, duration)
 
         return {
             "verwachting": timeline,
             "verwachting_deadline": self._next_deadline(now).isoformat(),
             "opwarm_runs": f"{len(self._runs)}/{MAX_RUNS}",
+            **self._last_run_info(),
             "opwarm_tabel": self._rate_view(),
             "opwarm_buiten_tabel": self._outdoor_view(),
             "current_price": current_price,
             "boiler_start": boiler["start"] if boiler else None,
-            "tomorrow_boiler_start": tomorrow_start,
+            "tomorrow_boiler_start": tomorrow["start"] if tomorrow else None,
+            "tomorrow_boiler_price": tomorrow["price"] if tomorrow else None,
+            "tomorrow_boiler_cost": tomorrow["cost"] if tomorrow else None,
+            "tomorrow_boiler_duration": round(duration_raw),
+            "tomorrow_blok_details": tomorrow["blok"] if tomorrow else [],
+            "tomorrow_alternatieven": tomorrow["alternatieven"] if tomorrow else [],
             "boiler_price": boiler["price"] if boiler else None,
             "boiler_cost": boiler["cost"] if boiler else None,
             "boiler_duration": round(duration_raw),
             "boiler_planned_duration": round(planned_minutes) if planned_minutes is not None else None,
             "boiler_needed": duration_raw > 0,
-            "boiler_rate": round(self._estimate_rate(start_temp, rate_outdoor), 3),
+            "boiler_status": self._boiler_status_label(boiler_is_warming),
+            "boiler_status_raw": status if status_entity else None,
+            "boiler_rate": round(
+                self._estimate_rate(start_temp, rate_outdoor, backup_blocked), 3
+            ),
+            "backup_factor": self._backup_factor_info(
+                start_temp, backup_blocked, backup_source
+            ),
             "boiler_mean_temp": boiler_mean,
             "boiler_target_temp": boiler_target,
+            "boiler_target_effective": round(boiler_target_effective, 1),
+            "boiler_plan_margin": round(plan_margin, 2),
+            "voorspelling_nauwkeurigheid": prediction_stats,
+            "uitschieter_runs": sum(1 for run in self._runs if run.get("outlier")),
             "outdoor_temp": outdoor_temp,
             "outdoor_now": outdoor_now,
             "opwarm_buiten_temp": round(rate_outdoor, 1),
@@ -604,6 +909,11 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "alternatieven": alternatives,
             "blok_prijs": _mean_of(blok, "prijs", 4),
             "blok_zon": _mean_of(blok, "zonaandeel", 2, scale=100),
+            "zon_overschot": [
+                {"t": row["t"], "kwh": row["overschot_kwh"]}
+                for row in timeline
+                if row.get("overschot_kwh") is not None
+            ],
             "blok_cop": _mean_of(blok, "cop", 2),
             "blok_temp": _mean_of(blok, "temperatuur", 1),
             "status_prijs": _coverage_status(prices, now, bool(cfg.get(CONF_PRICE_ENTITY)), reference),
@@ -622,7 +932,7 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         now: datetime,
         block_times: set[str],
     ) -> list[dict[str, Any]]:
-        """Prijs, zon en temperatuur per kwartier, op de tijden van de dynamische prijs."""
+        """Prijs, zon, temperatuur, COP en zonne-overschot per kwartier, op de tijden van de dynamische prijs."""
         deadline = self._next_deadline(now)
         floor = deadline - timedelta(hours=24)
         rows: list[dict[str, Any]] = []
@@ -637,6 +947,14 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else:
                 temp = None
             cost = None
+            cop = None
+            overschot_kwh = None
+            if zon is not None:
+                overschot_kwh = round(
+                    max(0.0, zon - self.config[CONF_BASE_LOAD])
+                    * SLOT_MINUTES / 60 / 1000,
+                    3,
+                )
             use_weather = self.config.get(CONF_USE_WEATHER, True)
             if temp is not None or not use_weather:
                 production = zon if zon is not None else 0.0
@@ -653,10 +971,79 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "z": round(zon) if zon is not None else None,
                     "c": round(temp, 1) if temp is not None else None,
                     "k": round(cost, 4) if cost is not None else None,
+                    "cop": round(cop, 2) if cop is not None else None,
+                    "overschot_kwh": overschot_kwh,
                     "b": 1 if start.isoformat() in block_times else 0,
                 }
             )
+        # Afgeronde kwartieren uit de bewaarde historie: de forecast kent geen
+        # temperaturen uit het verleden, waardoor k en cop daar anders leeg blijven.
+        cutoff = now - timedelta(minutes=SLOT_MINUTES)
+        by_stamp = {row["t"]: row for row in rows}
+        for stamp, stored in self._quarter_history.items():
+            start = _to_datetime(stamp)
+            if start is None or start < floor or start >= deadline or start > cutoff:
+                continue
+            row = by_stamp.get(stamp)
+            if row is None:
+                row = {
+                    "t": stamp,
+                    "p": None,
+                    "z": None,
+                    "c": None,
+                    "k": None,
+                    "cop": None,
+                    "overschot_kwh": None,
+                    "b": 0,
+                }
+                rows.append(row)
+                by_stamp[stamp] = row
+            if stored.get("k") is not None:
+                row["k"] = stored["k"]
+            if stored.get("cop") is not None:
+                row["cop"] = stored["cop"]
+            if stored.get("overschot_kwh") is not None:
+                row["overschot_kwh"] = stored["overschot_kwh"]
+        rows.sort(key=lambda row: row["t"])
         return rows
+
+    def _remember_quarters(self, rows: list[dict[str, Any]], now: datetime) -> None:
+        """Bewaar de waarden van afgeronde kwartieren voor de geschiedenis in `verwachting`."""
+        floor = self._next_deadline(now) - timedelta(hours=24)
+        changed = False
+        for row in rows:
+            start = _to_datetime(row.get("t"))
+            if start is None or start + timedelta(minutes=SLOT_MINUTES) > now:
+                continue
+            if (
+                row.get("k") is None
+                and row.get("cop") is None
+                and row.get("overschot_kwh") is None
+            ):
+                continue
+            previous = self._quarter_history.get(row["t"]) or {}
+            entry = {
+                "t": row["t"],
+                "k": row.get("k") if row.get("k") is not None else previous.get("k"),
+                "cop": row.get("cop") if row.get("cop") is not None else previous.get("cop"),
+                "overschot_kwh": (
+                    row.get("overschot_kwh")
+                    if row.get("overschot_kwh") is not None
+                    else previous.get("overschot_kwh")
+                ),
+            }
+            if previous != entry:
+                self._quarter_history[row["t"]] = entry
+                changed = True
+        for stamp in [
+            stamp for stamp in self._quarter_history if (_to_datetime(stamp) or floor) < floor
+        ]:
+            del self._quarter_history[stamp]
+            changed = True
+        if not changed:
+            return
+        rows_sorted = sorted(self._quarter_history.values(), key=lambda row: row["t"])
+        self.hass.async_create_task(self._quarter_store.async_save({"rows": rows_sorted}))
 
     async def _control_backup_switch(self, outdoor_temp: float | None, cfg: dict[str, Any]) -> None:
         """Zet de backup-switch aan (bijverwarming geblokkeerd) of uit op basis van de buitentemperatuur.
@@ -678,12 +1065,62 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         above = outdoor_temp > threshold
         want_on = not above if cfg.get(CONF_BACKUP_MODE) == BACKUP_MODE_REVERSED else above
         if want_on and state.state == "off":
-            await self._set_backup(switch_entity, on=True)
+            await self._set_backup(switch_entity, on=True, reason="tijdens de run")
         elif not want_on and state.state == "on":
-            await self._set_backup(switch_entity, on=False)
+            await self._set_backup(switch_entity, on=False, reason="tijdens de run")
 
-    async def _set_backup(self, switch_entity: str, on: bool) -> None:
+    def _backup_blocked_now(self) -> bool | None:
+        """Werkelijke stand van de backup-schakelaar: True = aan = bijverwarming geblokkeerd."""
+        entry = getattr(self, "entry", None)
+        if entry is None:
+            return None
+        entity_id = (entry.options or entry.data).get(CONF_BACKUP_SWITCH)
+        if not entity_id:
+            return None
+        state = self.hass.states.get(entity_id)
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return None
+        if state.state == "on":
+            return True
+        if state.state == "off":
+            return False
+        return None
+
+    def _backup_blocked_expected(
+        self, outdoor_temp: float | None, cfg: dict[str, Any] | None = None
+    ) -> bool | None:
+        """Verwachte stand bij het blok: True = aan = bijverwarming geblokkeerd."""
+        cfg = self.config if cfg is None else cfg
+        if not cfg.get(CONF_BACKUP_SWITCH):
+            return None
+        threshold = _to_float(cfg.get(CONF_BACKUP_TEMP_THRESHOLD))
+        if threshold is None or outdoor_temp is None:
+            return None
+        above = outdoor_temp > threshold
+        if cfg.get(CONF_BACKUP_MODE, DEFAULT_BACKUP_MODE) == BACKUP_MODE_REVERSED:
+            above = not above
+        return above
+
+    def _backup_estimate_state(
+        self, outdoor_temp: float | None, cfg: dict[str, Any]
+    ) -> tuple[bool | None, str]:
+        """Welke stand de duurschatting gebruikt, en of die werkelijk of verwacht is."""
+        if not cfg.get(CONF_BACKUP_SWITCH):
+            return None, "geen"
+        if self._run is not None:
+            blocked = self._backup_blocked_now()
+            return blocked, "werkelijk" if blocked is not None else "onbekend"
+        blocked = self._backup_blocked_expected(outdoor_temp, cfg)
+        return blocked, "verwacht" if blocked is not None else "onbekend"
+
+    async def _set_backup(self, switch_entity: str, on: bool, reason: str = "") -> None:
         """Zet de backup-switch en onthoud dat de integratie tijdens de run heeft geschakeld."""
+        _LOGGER.info(
+            "SmartBoiler: backup-switch %s -> %s%s",
+            switch_entity,
+            "aan" if on else "uit",
+            f" ({reason})" if reason else "",
+        )
         await self.hass.services.async_call(
             "switch",
             "turn_on" if on else "turn_off",
@@ -694,16 +1131,79 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._save()
 
     async def _finish_backup(self, cfg: dict[str, Any]) -> None:
-        """Aan het eind van de run: alleen schakelen als de integratie tijdens de run heeft geschakeld."""
+        """Aan het eind van de run: alleen schakelen als de integratie tijdens de run heeft geschakeld.
+
+        Een Zigbee-relais kan een commando missen zonder foutmelding. Daarom wordt de stand
+        kort na het schakelen gecontroleerd en zo nodig een paar keer herhaald. De vlag
+        blijft staan tot de schakelaar werkelijk in de eindstand staat.
+        """
         switch_entity = cfg.get(CONF_BACKUP_SWITCH)
         if not switch_entity or not self._backup_changed:
             return
         end_on = cfg.get(CONF_BACKUP_MODE) == BACKUP_MODE_REVERSED
         state = self.hass.states.get(switch_entity)
-        if state and state.state in ("on", "off") and (state.state == "on") != end_on:
-            await self._set_backup(switch_entity, on=end_on)
+        if state is None or state.state not in ("on", "off"):
+            if self._backup_retries >= BACKUP_SWITCH_RETRIES:
+                _LOGGER.error(
+                    "SmartBoiler: stand van backup-switch %s blijft onbekend; terugschakelen opgegeven",
+                    switch_entity,
+                )
+                self._backup_retries = 0
+                self._backup_changed = False
+                self._save()
+                return
+            self._backup_retries += 1
+            _LOGGER.warning(
+                "SmartBoiler: stand van backup-switch %s is onbekend; terugschakelen wordt zo opnieuw geprobeerd",
+                switch_entity,
+            )
+            self._schedule_backup_check()
+            return
+        if (state.state == "on") != end_on:
+            if self._backup_retries >= BACKUP_SWITCH_RETRIES:
+                _LOGGER.error(
+                    "SmartBoiler: backup-switch %s staat nog %s terwijl %s verwacht wordt; opgegeven na %s pogingen",
+                    switch_entity,
+                    state.state,
+                    "aan" if end_on else "uit",
+                    self._backup_retries,
+                )
+                self._backup_retries = 0
+                self._backup_changed = False
+                self._save()
+                return
+            self._backup_retries += 1
+            await self._set_backup(switch_entity, on=end_on, reason="einde run")
+            self._schedule_backup_check()
+            return
+        if self._backup_retries:
+            _LOGGER.info(
+                "SmartBoiler: backup-switch %s staat nu %s, einde run bevestigd",
+                switch_entity,
+                state.state,
+            )
+        self._backup_retries = 0
         self._backup_changed = False
         self._save()
+
+    def _cancel_backup_check(self) -> None:
+        """Stop de geplande controle van de backup-switch."""
+        if self._cancel_backup_check_handle is not None:
+            self._cancel_backup_check_handle()
+            self._cancel_backup_check_handle = None
+
+    def _schedule_backup_check(self) -> None:
+        """Controleer enkele seconden na het schakelen of het relais echt gevolgd is."""
+        self._cancel_backup_check()
+        self._cancel_backup_check_handle = async_call_later(
+            self.hass, BACKUP_SWITCH_CHECK_SECONDS, self._async_backup_check
+        )
+
+    @callback
+    def _async_backup_check(self, _now: datetime) -> None:
+        """Vraag een update aan, zodat `_finish_backup()` de stand opnieuw beoordeelt."""
+        self._cancel_backup_check_handle = None
+        self.hass.async_create_task(self.async_request_refresh())
 
     async def _async_control_boiler(
         self,
@@ -737,6 +1237,8 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     and status not in heating
                     and status not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
                 ) or now >= self._boiler_end
+                # _boiler_end is alleen het vangnet van 3 uur; de geplande
+                # opwarmduur schakelt de boiler niet meer uit.
             else:
                 reached = mean_temp is not None and target_temp is not None and mean_temp >= target_temp
                 finished = reached or now >= self._boiler_end
@@ -745,16 +1247,13 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._heating_seen = False
                 self._save()
                 await self._set_boiler(entity_id, switch_id, self._boiler_mode_off, on=False)
-                await self._finish_backup(cfg)
             return
 
         if boiler is None or planned_minutes <= 0:
             return
         slot_start = boiler["start"]
         if slot_start <= now < slot_start + timedelta(minutes=SLOT_MINUTES):
-            self._boiler_end = now + timedelta(
-                minutes=max(planned_minutes, BOILER_MIN_MINUTES) + BOILER_MARGIN_MINUTES
-            )
+            self._boiler_end = now + timedelta(minutes=BOILER_MAX_RUN_MINUTES)
             self._heating_seen = False
             self._backup_changed = False
             self._save()
@@ -867,6 +1366,74 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         target = _to_float(water.attributes.get("temperature")) if water is not None else None
         return mean, target
 
+    def _run_status(self, now: datetime, heating: bool | None) -> bool:
+        """Verwerk de boilerstatus van een lopende run.
+
+        Geeft True terug als de run vastgehouden moet worden omdat de status
+        tijdelijk onbeschikbaar is. Een expliciete 'niet verwarmen' rondt de run
+        meteen af, ook als de meter (nog) stilstaat.
+        """
+        if self._run is None:
+            self._status_unavailable_since = None
+            return False
+        if heating is False:
+            self._status_unavailable_since = None
+            if self._run["last"] < now:
+                self._run["last"] = now
+            self._finish_run()
+            self._rate_anchor = None
+            self._save()
+            return False
+        if heating is None:
+            if self._status_unavailable_since is None:
+                self._status_unavailable_since = now
+            if now - self._status_unavailable_since < timedelta(minutes=UNAVAILABLE_GRACE_MINUTES):
+                return True
+            self._status_unavailable_since = None
+            if self._run["last"] < now:
+                self._run["last"] = now
+            self._finish_run()
+            self._rate_anchor = None
+            self._save()
+            return False
+        self._status_unavailable_since = None
+        # Zolang de dhw-status verwarmen meldt, lopen de run en het leren door —
+        # ook als de energiemeter even geen tik geeft (bijvoorbeeld defrost).
+        return True
+
+    def _hold_learning(
+        self,
+        now: datetime,
+        mean_temp: float | None,
+        outdoor_temp: float | None,
+        temps: list[tuple[datetime, float]] | None,
+        meter_missing: bool = True,
+    ) -> None:
+        """Volg de run tijdens een meteronderbreking, zolang de dhw-status verwarmt.
+
+        meter_missing is alleen True als de meter geen waarde gaf. Een tik zonder
+        verbruik terwijl de meter wel antwoordt (start, defrost, laatste minuten)
+        is gemeten verbruik van 0 en maakt het verbruik van de run niet onvolledig.
+
+        De temperatuur en de buitenfactor blijven in het run-record komen, zodat
+        duur en leertabel de echte opwarming volgen. Het verbruik is in dit gat
+        niet gemeten: de run wordt gemarkeerd, zodat _finish_run() geen COP uit
+        een gedeeltelijk gemeterde kWh berekent.
+        """
+        run = self._run
+        if run is None:
+            return
+        run["last"] = now
+        learning_temp = self._rate_outdoor_temp(temps or [], now, outdoor_temp)
+        run["outdoor"].append(learning_temp)
+        if meter_missing:
+            run["meter_incomplete"] = True
+        if mean_temp is not None:
+            run["boiler"].append(mean_temp)
+            run.setdefault("blocked", []).append(self._backup_blocked_now())
+            run["thermal_rise"] += self._counted_rise(mean_temp)
+            self._sample_rate(now, mean_temp, learning_temp, self._backup_blocked_now())
+
     def _track_run(
         self,
         now: datetime,
@@ -874,9 +1441,12 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         mean_temp: float | None,
         outdoor_temp: float | None,
         temps: list[tuple[datetime, float]] | None = None,
+        hold: bool = False,
     ) -> None:
         """Leer de opwarmsnelheid en COP uit doorlopende warmtepompruns."""
         if kwh is None:
+            if hold:
+                self._hold_learning(now, mean_temp, outdoor_temp, temps)
             return
         if self._last_kwh is None:
             self._last_kwh = kwh
@@ -886,16 +1456,26 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         delta = kwh - self._last_kwh
         self._last_kwh = kwh
         if not 0.0 <= delta <= MAX_METER_DELTA_KWH:
-            # Meterreset of stroomonderbreking: er is niets verbruikt. De run wordt
-            # afgebroken, zodat het verbruik van na de reset niet aan de run hangt.
-            _LOGGER.warning(
-                "SmartBoiler: energiemeter sprong met %.2f kWh — run afgebroken (meterreset of stroomonderbreking)",
-                delta,
-            )
-            self._run = None
-            self._rate_anchor = None
-            self._thermal_ref_temp = mean_temp
-            return
+            if hold and self._run is not None and delta > MAX_METER_DELTA_KWH:
+                # De meter komt terug na een onderbreking; het opgelopen verbruik
+                # hoort bij dezelfde run en is geen reset.
+                _LOGGER.info(
+                    "SmartBoiler: meter weer beschikbaar na onderbreking (+%.2f kWh)", delta
+                )
+            else:
+                # Meterreset of stroomonderbreking: er is niets verbruikt. De run
+                # wordt afgebroken, zodat verbruik van na de reset er niet aan hangt.
+                _LOGGER.warning(
+                    "SmartBoiler: energiemeter sprong met %.2f kWh — run afgebroken "
+                    "(meterreset of stroomonderbreking)",
+                    delta,
+                )
+                if self._run is not None:
+                    self._learn_samples(self._run)
+                self._run = None
+                self._rate_anchor = None
+                self._thermal_ref_temp = mean_temp
+                return
 
         if delta > 0.001:
             if self._run is None:
@@ -904,10 +1484,12 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._save()
             return
 
-        if self._run is not None:
+        if self._run is not None and not hold:
             self._finish_run()
             self._rate_anchor = None
             self._save()
+        elif hold:
+            self._hold_learning(now, mean_temp, outdoor_temp, temps, meter_missing=False)
         # Een run start vanaf de laatste meting vóór de pomp aansloeg, niet vanaf de eerste meting erna.
         if mean_temp is not None:
             self._thermal_ref_temp = mean_temp
@@ -921,6 +1503,10 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "thermal_rise": 0.0,
             "electrical_kwh": 0.0,
         }
+        prediction = self._last_prediction
+        if prediction and now - prediction["at"] <= timedelta(minutes=PREDICTION_MAX_AGE_MINUTES):
+            self._run["predicted_minutes"] = round(prediction["minutes"], 1)
+            self._run["predicted_target"] = round(prediction["target"], 1)
         self._draw_off = False
         self._rate_anchor = None
 
@@ -941,8 +1527,9 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         run["outdoor"].append(learning_temp)
         if mean_temp is not None:
             run["boiler"].append(mean_temp)
+            run.setdefault("blocked", []).append(self._backup_blocked_now())
             run["thermal_rise"] += self._counted_rise(mean_temp)
-            self._sample_rate(now, mean_temp, learning_temp)
+            self._sample_rate(now, mean_temp, learning_temp, self._backup_blocked_now())
         # Tapwater dat tijdens het tappen wordt opgewarmd, komt niet in de COP.
         if not self._draw_off:
             run["electrical_kwh"] += delta
@@ -968,12 +1555,20 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._thermal_ref_temp = boiler_temp
         return 0.0
 
-    def _sample_rate(self, now: datetime, boiler_temp: float, outdoor_temp: float | None) -> None:
+    def _sample_rate(
+        self,
+        now: datetime,
+        boiler_temp: float,
+        outdoor_temp: float | None,
+        backup_blocked: bool | None = None,
+    ) -> None:
         """Leer de opwarmsnelheid per interval van minstens 15 minuten.
 
         Een interval wordt ingedeeld in de temperatuurband van zijn midden, niet in
         de band van het hele run-gemiddelde. Een run van 25 naar 55 °C levert zo
         data voor alle banden die hij doorloopt. Tappen breekt het interval af.
+        De stand van de backup-schakelaar wordt per meting meegegeven, zodat een
+        run met bijverwarming niet dezelfde band vervuilt als een run zonder.
         """
         anchor = self._rate_anchor
         if anchor is None or self._draw_off:
@@ -990,11 +1585,18 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         rate = rise / minutes
         if not RATE_SAMPLE_MIN_C_PER_H <= rate * 60 <= RATE_SAMPLE_MAX_C_PER_H:
             return
-        self._learn_rate(
-            (anchor_temp + boiler_temp) / 2,
+        sample = [
+            round((anchor_temp + boiler_temp) / 2, 2),
             outdoor_temp if outdoor_temp is not None else DEFAULT_OUTDOOR_TEMP,
-            rate,
-        )
+            round(rate, 4),
+            backup_blocked,
+        ]
+        if self._run is not None:
+            # Pas leren als de run klaar is: een uitschieter (tapwater, ontdooien) mag de
+            # tabellen niet vervuilen en een mediaan laat zich niet terugdraaien.
+            self._run.setdefault("rate_samples", []).append(sample)
+        else:
+            self._learn_rate(*sample)
 
     def _finish_run(self) -> None:
         run = self._run
@@ -1004,27 +1606,58 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         minutes = (run["last"] - run["start"]).total_seconds() / 60
         if minutes < MIN_RUN_MINUTES or run["thermal_rise"] <= 0:
+            self._learn_samples(run)
             return
 
         # Thermische warmte in kWh: liters × 0,001163 × temperatuurstijging
         thermal_kwh = self._boiler_capacity_liters * 0.001163 * run["thermal_rise"]
-        electrical_kwh = run["electrical_kwh"]
+        # Bij een meteronderbreking is het verbruik onvolledig. De run blijft
+        # bewaard (duur en temperatuur zijn echt), maar verbruik en COP worden
+        # leeg gelaten: een paar gemeterde seconden zou een valse hoge COP geven.
+        meter_incomplete = bool(run.get("meter_incomplete", False))
+        electrical_kwh = None if meter_incomplete else run["electrical_kwh"]
 
-        cop = thermal_kwh / electrical_kwh if electrical_kwh > 0 else None
+        cop = (
+            None
+            if meter_incomplete or electrical_kwh is None or electrical_kwh <= 0
+            else thermal_kwh / electrical_kwh
+        )
 
         outdoor_mean = sum(run["outdoor"]) / len(run["outdoor"]) if run["outdoor"] else None
         boiler_temps = run["boiler"]
         boiler_mean_run = sum(boiler_temps) / len(boiler_temps) if boiler_temps else None
+        # Backupstand van de run: de stand die bij de meeste metingen gold (None = onbekend).
+        states = [b for b in run.get("blocked", []) if b is not None]
+        run_blocked = (sum(states) * 2 > len(states)) if states else None
+        outlier = _is_cop_outlier(
+            cop, self._runs, run_blocked, self._boiler_capacity_liters, run["thermal_rise"]
+        )
+        if not outlier:
+            self._learn_samples(run)
         self._runs.append(
             {
+                "start": run["start"].isoformat(),
+                "end": run["last"].isoformat(),
+                "minutes": math.floor(minutes + 0.5),
                 "outdoor": round(outdoor_mean, 1) if outdoor_mean is not None else None,
                 "boiler": round(boiler_mean_run, 1) if boiler_mean_run is not None else None,
+                "end_temp": round(max(boiler_temps), 1) if boiler_temps else None,
+                "backup_blocked": run_blocked,
                 "rate": round(run["thermal_rise"] / minutes, 3),
-                "cop": round(cop, 2) if cop is not None else None,
+                "cop": round(cop, 2) if cop is not None and not outlier else None,
+                "start_temp": round(boiler_temps[0], 1) if boiler_temps else None,
+                "thermal_rise": round(run["thermal_rise"], 2),
+                "predicted_minutes": run.get("predicted_minutes"),
+                "predicted_target": run.get("predicted_target"),
                 "thermal_kwh": round(thermal_kwh, 2),
-                "electrical_kwh": round(electrical_kwh, 2),
+                "electrical_kwh": (
+                    round(electrical_kwh, 2) if electrical_kwh is not None else None
+                ),
             }
         )
+        if outlier:
+            self._runs[-1]["outlier"] = True
+            self._runs[-1]["cop_raw"] = round(cop, 2)
         self._runs = self._runs[-MAX_RUNS:]
         self._save()
 
@@ -1038,6 +1671,8 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "boiler_mode_on": self._boiler_mode_on,
                     "boiler_mode_off": self._boiler_mode_off,
                     "boiler_rate_table": self._rate_table,
+                    "boiler_rate_table_blocked": self._rate_table_blocked,
+                    "boiler_rate_table_allowed": self._rate_table_allowed,
                     "outdoor_factor_table": self._outdoor_table,
                     "probe_last": self._probe_last,
                     "run": _run_to_storage(self._run),
@@ -1068,7 +1703,9 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         deadline = self._next_deadline(now)
         plan = self._plan if self._plan is not None and self._plan["deadline"] == deadline else None
         if plan is not None and plan["slot"] is not None and plan["slot"]["start"] <= now:
-            return plan
+            # Het startmoment ligt vast, de duur niet: toon de actuele duur in plaats van de
+            # waarde van vlak voor de start.
+            return {**plan, "minutes": duration}
         if not prices:
             return plan
 
@@ -1076,11 +1713,6 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         slot_minutes = max(minutes, BOILER_MIN_MINUTES)
         ranked = self._ranked_slots(prices, solar, temps, outdoor_temp, now, slot_minutes, earliest=now)
         slot = ranked[0] if ranked else None
-
-        if plan is not None and plan["slot"] is not None and slot is not None and slot["start"] != plan["slot"]["start"]:
-            current = next((s for s in ranked if s["start"] == plan["slot"]["start"]), None)
-            if current is not None and slot["cost"] >= current["cost"] * (1 - SWITCH_THRESHOLD):
-                slot = current
 
         old_start = plan["slot"]["start"] if plan is not None and plan["slot"] is not None else None
         new_start = slot["start"] if slot is not None else None
@@ -1098,7 +1730,7 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         outdoor_temp: float | None,
         now: datetime,
         duration: float,
-    ) -> datetime | None:
+    ) -> dict[str, Any] | None:
         """Startmoment voor het blok een dag later: van de huidige deadline tot de deadline daarna."""
         window_start = self._next_deadline(now)
         window_end = window_start + timedelta(days=1)
@@ -1111,12 +1743,38 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ranked = self._ranked_slots(
             prices, solar, temps, outdoor_temp, window_start, slot_minutes, earliest=window_start
         )
-        return ranked[0]["start"] if ranked else None
+        if not ranked:
+            return None
+        best = ranked[0]
+        block_slots = max(1, math.ceil(slot_minutes / SLOT_MINUTES))
+        return {
+            "start": best["start"],
+            "price": best["price"],
+            "cost": best["cost"],
+            "blok": self._block_details(best["start"], block_slots, prices, solar, temps, outdoor_temp),
+            "alternatieven": [
+                {"tijd": slot["start"].isoformat(), "prijs": round(slot["price"], 4), "kosten": round(slot["cost"], 4)}
+                for slot in ranked
+                if slot["start"] != best["start"]
+            ][:3],
+        }
 
     async def async_reset_plan(self) -> None:
         self._plan = None
         self._save()
         await self.async_request_refresh()
+
+    def _last_run_info(self) -> dict[str, Any]:
+        """Gegevens van de laatste afgeronde run, voor de sensoren."""
+        run = self._runs[-1] if self._runs else None
+        return {
+            "last_run_minutes": (
+                math.floor(run["minutes"] + 0.5) if run and run.get("minutes") is not None else None
+            ),
+            "last_run_start": run.get("start") if run else None,
+            "last_run_end": run.get("end") if run else None,
+            "last_run_boiler_temp": run.get("boiler") if run else None,
+        }
 
     async def async_reset_runs(self) -> None:
         """Wist de opwarmruns (COP-historie). De geleerde opwarmsnelheid blijft staan."""
@@ -1124,11 +1782,39 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._save()
         await self.async_request_refresh()
 
+    async def async_reset_learning(self) -> None:
+        """Wist de geleerde tabellen. De opwarmruns en de COP-historie blijven staan."""
+        self._rate_table = {}
+        self._rate_table_blocked = {}
+        self._rate_table_allowed = {}
+        self._outdoor_table = {}
+        self._save()
+        await self.async_request_refresh()
+
+    def _learning_bands(self) -> tuple[int, int]:
+        """Aantal gemeten banden in de leertabel en de buitentemperatuur-tabel."""
+        rate = sum(1 for v in self._rate_table.values() if v.get("n", 0) > 0)
+        outdoor = sum(1 for v in self._outdoor_table.values() if v.get("n", 0) > 0)
+        return rate, outdoor
+
+    def _load_learning(self, stored: dict[str, Any]) -> bool:
+        """Laad de leertabellen; True als ze nooit zijn opgeslagen en uit de runs opgebouwd moeten worden."""
+        stored_rate = stored.get("boiler_rate_table")
+        self._rate_table = stored_rate or {}
+        self._rate_table_blocked = stored.get("boiler_rate_table_blocked") or {}
+        self._rate_table_allowed = stored.get("boiler_rate_table_allowed") or {}
+        self._outdoor_table = stored.get("outdoor_factor_table") or {}
+        return stored_rate is None
+
     def _next_deadline(self, now: datetime) -> datetime:
         deadline = now.replace(hour=int(self.config[CONF_BOILER_DEADLINE_HOUR]), minute=0, second=0, microsecond=0)
         if deadline <= now:
             deadline += timedelta(days=1)
         return deadline
+
+    @staticmethod
+    def _boiler_status_label(warming: bool) -> str:
+        return "Verwarmen" if warming else "Uit"
 
     @staticmethod
     def _rate_key(temp: float) -> str:
@@ -1152,50 +1838,126 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _update_rate(self, temp: float, rate: float) -> None:
         self._push_sample(self._rate_table, self._rate_key(temp), rate, "rate")
 
-    def _rate_fit(self) -> tuple[float, float] | None:
-        points = [(float(k), v["rate"]) for k, v in self._rate_table.items() if v.get("n", 0) > 0]
-        if len(points) < 2:
-            return None
-        mean_x = sum(x for x, _ in points) / len(points)
-        mean_y = sum(y for _, y in points) / len(points)
-        sxx = sum((x - mean_x) ** 2 for x, _ in points)
-        if sxx == 0:
-            return None
-        slope = sum((x - mean_x) * (y - mean_y) for x, y in points) / sxx
-        return slope, mean_y - slope * mean_x
+    @staticmethod
+    def _rate_curve(table: dict[str, dict[str, Any]]) -> list[tuple[float, float]]:
+        """Dalende fit door de gemeten banden van één leertabel.
 
-    def _rate_for(self, temp: float) -> float:
-        entry = self._rate_table.get(self._rate_key(temp))
-        if entry and entry.get("n", 0) > 0:
-            return max(MIN_RATE, entry["rate"])
-        points = [(float(k), v["rate"]) for k, v in self._rate_table.items() if v.get("n", 0) > 0]
-        if len(points) >= 4:
-            coeffs = _quadratic_fit(points)
-            if coeffs is not None:
-                a, b, c = coeffs
-                return min(RATE_MAX, max(MIN_RATE, a * temp * temp + b * temp + c))
-        fit = self._rate_fit()
-        if fit is not None:
-            slope, intercept = fit
-            return min(RATE_MAX, max(MIN_RATE, slope * temp + intercept))
-        measured = [v["rate"] for v in self._rate_table.values() if v.get("n", 0) > 0]
-        if len(measured) == 1:
-            return max(MIN_RATE, measured[0])
+        Een meting wordt ingedeeld op het midden van haar interval, dus hoort bij
+        het midden van de band (sleutel + RATE_BAND_C / 2), niet bij de ondergrens.
+        """
+        points = [
+            (float(key) + RATE_BAND_C / 2, entry["rate"], max(1, int(entry.get("n", 0))))
+            for key, entry in table.items()
+            if entry.get("n", 0) > 0
+        ]
+        return _monotone_rate_fit(points)
+
+    def _track_table(self, backup_blocked: bool | None) -> dict[str, dict[str, float]] | None:
+        """Het leerspoor dat bij de backupstand hoort: True = geblokkeerd, False = toegestaan."""
+        if backup_blocked is True:
+            return self._rate_table_blocked
+        if backup_blocked is False:
+            return self._rate_table_allowed
+        return None
+
+    def _track_rate(self, temp: float, backup_blocked: bool | None) -> float | None:
+        """Snelheid uit het bijbehorende spoor, maar alleen als die band genoeg metingen heeft."""
+        table = self._track_table(backup_blocked)
+        if table is None:
+            return None
+        entry = table.get(self._rate_key(temp))
+        if entry and entry.get("n", 0) >= RATE_BACKUP_MIN_SAMPLES:
+            curve = self._rate_curve(table)
+            if curve:
+                return min(RATE_MAX, max(MIN_RATE, _interpolate(curve, temp)))
+        return None
+
+    def _rate_for(self, temp: float, backup_blocked: bool | None = None) -> float:
+        tracked = self._track_rate(temp, backup_blocked)
+        if tracked is not None:
+            return tracked
+        curve = self._rate_curve(self._rate_table)
+        if curve:
+            return min(RATE_MAX, max(MIN_RATE, _interpolate(curve, temp)))
         return DEFAULT_RATE
 
     def _rate_view(self) -> list[dict[str, Any]]:
         centers = [10.0 + i * RATE_BAND_C for i in range(int(50 / RATE_BAND_C) + 1)]
         view = []
         for center in centers:
-            entry = self._rate_table.get(self._rate_key(center))
+            key = self._rate_key(center)
+            entry = self._rate_table.get(key)
+            blocked = self._rate_table_blocked.get(key)
+            allowed = self._rate_table_allowed.get(key)
+            factor = None
+            if (
+                blocked
+                and allowed
+                and blocked.get("n", 0) >= RATE_BACKUP_MIN_SAMPLES
+                and allowed.get("n", 0) >= RATE_BACKUP_MIN_SAMPLES
+                and blocked.get("rate", 0) > 0
+            ):
+                factor = round(allowed["rate"] / blocked["rate"], 3)
             view.append(
                 {
                     "temp": center,
-                    "opwarmsnelheid": round(self._rate_for(center), 3),
+                    "opwarmsnelheid": round(self._rate_for(center + RATE_BAND_C / 2), 3),
                     "runs": int(entry["n"]) if entry else 0,
+                    "geblokkeerd": (
+                        {
+                            "snelheid": round(blocked["rate"], 3),
+                            "metingen": int(blocked["n"]),
+                        }
+                        if blocked
+                        else None
+                    ),
+                    "toegestaan": (
+                        {
+                            "snelheid": round(allowed["rate"], 3),
+                            "metingen": int(allowed["n"]),
+                        }
+                        if allowed
+                        else None
+                    ),
+                    "backupfactor": factor,
                 }
             )
         return view
+
+    def _backup_factor_info(
+        self,
+        boiler_temp: float,
+        backup_blocked: bool | None,
+        source: str,
+    ) -> dict[str, Any]:
+        """Welk leerspoor de schatting gebruikt en wat het verschil tussen beide is."""
+        key = self._rate_key(boiler_temp)
+        blocked = self._rate_table_blocked.get(key) or {}
+        allowed = self._rate_table_allowed.get(key) or {}
+        factor = None
+        if (
+            blocked.get("n", 0) >= RATE_BACKUP_MIN_SAMPLES
+            and allowed.get("n", 0) >= RATE_BACKUP_MIN_SAMPLES
+            and blocked.get("rate", 0) > 0
+        ):
+            factor = round(allowed["rate"] / blocked["rate"], 3)
+        return {
+            "stand": (
+                "geblokkeerd"
+                if backup_blocked is True
+                else "toegestaan"
+                if backup_blocked is False
+                else None
+            ),
+            "bron": source,
+            "band": round(float(key) + RATE_BAND_C / 2, 1),
+            "gebruikt_spoor": self._track_rate(boiler_temp, backup_blocked) is not None,
+            "backupfactor": factor,
+            "geblokkeerd_snelheid": round(blocked["rate"], 3) if blocked else None,
+            "toegestaan_snelheid": round(allowed["rate"], 3) if allowed else None,
+            "metingen_geblokkeerd": int(blocked.get("n", 0)),
+            "metingen_toegestaan": int(allowed.get("n", 0)),
+        }
 
     def _outdoor_view(self) -> list[dict[str, Any]]:
         view = []
@@ -1214,24 +1976,62 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._push_sample(self._outdoor_table, self._rate_key(temp), ratio, "factor")
 
     def _outdoor_factor(self, temp: float) -> float:
-        """Buitentemperatuur-factor, genormaliseerd op de band rond de referentietemperatuur."""
+        """Buitentemperatuur-factor, stijgend en genormaliseerd op 10 °C."""
         points = sorted(
-            (float(k) + RATE_BAND_C / 2, v["factor"]) for k, v in self._outdoor_table.items() if v.get("n", 0) > 0
+            (
+                float(k),
+                float(v["factor"]),
+                max(1, int(v.get("n", 0))),
+            )
+            for k, v in self._outdoor_table.items()
+            if v.get("n", 0) > 0 and float(v["factor"]) > 0
         )
         if not points:
             return 1.0
-        ref = min(points, key=lambda p: abs(p[0] - REF_OUTDOOR_C))[1]
+        # Factor stijgt met buitentemperatuur; dalende meetruis wordt gewogen samengevoegd.
+        fit = _monotone_rate_fit([(x, -y, n) for x, y, n in points])
+        curve = [(x, -y) for x, y in fit]
+        ref = _interpolate(curve, REF_OUTDOOR_C)
         if ref <= 0:
             return 1.0
-        normalized = [(x, y / ref) for x, y in points]
+        normalized = [(x, y / ref) for x, y in curve]
         return min(OUTDOOR_FACTOR_MAX, max(OUTDOOR_FACTOR_MIN, _interpolate(normalized, temp)))
 
-    def _learn_rate(self, boiler_temp: float, outdoor_temp: float, rate: float) -> None:
-        """Leer de boilertabel (zonder buiteninvloed) en de buitenfactor uit één run."""
-        self._update_rate(boiler_temp, rate / self._outdoor_factor(outdoor_temp))
-        base = self._rate_for(boiler_temp)
-        if base > 0:
-            self._update_outdoor(outdoor_temp, rate / base)
+    def _learn_samples(self, run: dict[str, Any]) -> None:
+        """Leer de tijdens de run bewaarde intervallen in de tabellen."""
+        for temp, outdoor, rate, blocked in run.get("rate_samples", []):
+            self._learn_rate(temp, outdoor, rate, blocked)
+
+    def _learn_rate(
+        self,
+        boiler_temp: float,
+        outdoor_temp: float,
+        rate: float,
+        backup_blocked: bool | None = None,
+    ) -> None:
+        """Leer de boilertabel (zonder buiteninvloed) en de buitenfactor uit één run.
+
+        De gecombineerde tabel blijft de terugval. Is de stand van de
+        backup-schakelaar bekend, dan gaat dezelfde meting ook naar het spoor
+        geblokkeerd (aan) of toegestaan (uit).
+        """
+        normalized = rate / self._outdoor_factor(outdoor_temp)
+        # De gecombineerde tabel is de terugval voor geblokkeerd en onbekend, en de
+        # basis van de terugval voor toegestaan (BACKUP_FALLBACK_FACTOR). Metingen met
+        # het element erbij horen daar niet in: de terugval zou ze dubbel tellen.
+        if backup_blocked is not False:
+            self._update_rate(boiler_temp, normalized)
+        track = self._track_table(backup_blocked)
+        if track is not None:
+            self._push_sample(track, self._rate_key(boiler_temp), normalized, "rate")
+        # Onder de backup-drempel (backup toegestaan) bevat de snelheid ook het
+        # element. Die verhouding hoort niet in de buitenfactor: zij is hoger dan bij
+        # warmer weer en dwingt de stijgende fit tot één vlakke factor. Die runs
+        # leren alleen in het spoor toegestaan.
+        if backup_blocked is not False:
+            base = self._rate_for(boiler_temp, backup_blocked)
+            if base > 0:
+                self._update_outdoor(outdoor_temp, rate / base)
 
     def _rate_outdoor_temp(
         self,
@@ -1265,13 +2065,54 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return _temp_at(temps, when, outdoor_temp if outdoor_temp is not None else DEFAULT_OUTDOOR_TEMP)
         return outdoor_temp
 
-    def _estimate_rate(self, boiler_temp: float, outdoor_temp: float | None) -> float:
+    def _estimate_rate(
+        self,
+        boiler_temp: float,
+        outdoor_temp: float | None,
+        backup_blocked: bool | None = None,
+    ) -> float:
         """Opwarmsnelheid in graden per minuut: boilertabel × buitenfactor."""
+        if backup_blocked is False and self._track_rate(boiler_temp, False) is None:
+            # Het spoor "toegestaan" heeft hier te weinig metingen. De terugval is de
+            # warmtepomp-snelheid maal de gemeten backupfactor. Die factor komt uit runs bij
+            # 0 tot 2 °C en bevat het koude weer al, dus de buitenfactor telt niet mee.
+            rate = self._rate_for(boiler_temp) * BACKUP_FALLBACK_FACTOR
+            return min(RATE_MAX, max(MIN_RATE, rate))
         reference = outdoor_temp if outdoor_temp is not None else DEFAULT_OUTDOOR_TEMP
-        rate = self._rate_for(boiler_temp) * self._outdoor_factor(reference)
+        rate = self._rate_for(boiler_temp, backup_blocked) * self._outdoor_factor(reference)
         return min(RATE_MAX, max(MIN_RATE, rate))
 
-    def _heatup_minutes(self, start_temp: float, target_temp: float, outdoor_temp: float | None) -> float:
+    def _effective_target(self, target: float, backup_blocked: bool | None = None) -> float:
+        """Doeltemperatuur voor de opwarmduur: waar recente runs echt eindigden.
+
+        De eindtemperatuur hangt van de bijverwarming af: met alleen de warmtepomp
+        stopt de boiler lager dan met de elektrische backup. Daarom tellen alleen
+        runs met dezelfde backupstand mee als die bekend is.
+
+        Alleen runs die dicht bij het doel kwamen (binnen EFFECTIVE_TARGET_WINDOW_C)
+        tellen mee, zodat een onderbroken run het doel niet omlaag trekt. Zonder
+        EFFECTIVE_TARGET_MIN_RUNS zulke runs blijft het ingestelde doel gelden, en
+        de uitkomst ligt nooit boven dat doel.
+        """
+        ends = [
+            run["end_temp"]
+            for run in self._runs
+            if run.get("end_temp") is not None
+            and run["end_temp"] >= target - EFFECTIVE_TARGET_WINDOW_C
+            and (backup_blocked is None or run.get("backup_blocked") == backup_blocked)
+        ][-EFFECTIVE_TARGET_RUNS:]
+        if len(ends) < EFFECTIVE_TARGET_MIN_RUNS:
+            return target
+        ends.sort()
+        return min(target, ends[len(ends) // 2])
+
+    def _heatup_minutes(
+        self,
+        start_temp: float,
+        target_temp: float,
+        outdoor_temp: float | None,
+        backup_blocked: bool | None = None,
+    ) -> float:
         """Opwarmduur in minuten: de snelheid per temperatuurband, opgeteld over de hele weg naar het doel.
 
         De snelheid verandert met de temperatuur. Eén snelheid op de starttemperatuur
@@ -1282,7 +2123,7 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         temp = start_temp
         while temp < target_temp - 1e-6:
             step = min(RATE_BAND_C, target_temp - temp)
-            minutes += step / self._estimate_rate(temp + step / 2, outdoor_temp)
+            minutes += step / self._estimate_rate(temp + step / 2, outdoor_temp, backup_blocked)
             temp += step
         return minutes
 
@@ -1291,7 +2132,7 @@ class SmartBoilerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         entity_ids = self.config.get(CONF_SOLAR_ENTITY) or []
         if isinstance(entity_ids, str):
             entity_ids = [entity_ids]
-        series = [_series(self.hass.states.get(eid), "watts") for eid in entity_ids]
+        series = [_solar_series(self.hass.states.get(eid)) for eid in entity_ids]
         series = [forecast for forecast in series if forecast]
         if not series:
             return []

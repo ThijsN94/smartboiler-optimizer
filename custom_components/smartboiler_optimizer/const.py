@@ -42,7 +42,7 @@ DEFAULT_OUTDOOR_TEMP = 7.0
 DEFAULT_RATE = 0.26  # graden per minuut, tot er geleerde runs zijn
 MIN_RATE = 0.05
 MIN_RUN_MINUTES = 5
-BOILER_MARGIN_MINUTES = 15
+BOILER_MAX_RUN_MINUTES = 180  # vangnet: maximaal 3 uur per run
 BOILER_MIN_MINUTES = 30
 MAX_RUNS = 50
 DEFAULT_BACKUP_TEMP_THRESHOLD = 5.0
@@ -61,6 +61,9 @@ RATE_SAMPLE_MIN_MINUTES = 15
 # or are sensor noise; they say nothing about how fast the boiler can heat.
 RATE_SAMPLE_MIN_C_PER_H = 2.0
 RATE_SAMPLE_MAX_C_PER_H = 50.0
+# Per band, the separate backup tracks (blocked / allowed) are only used once
+# they have this many samples. Until then the combined table is the fallback.
+RATE_BACKUP_MIN_SAMPLES = 3
 # A fall of more than this while heating is hot water being drawn off.
 DRAW_OFF_DROP_C = 1.0
 # A temperature probe that drops out is held at its last value. After this many
@@ -71,6 +74,9 @@ PROBE_HOLD_WARN_MINUTES = 15
 # example a Zigbee plug that reboots and reports 0 kWh) shows as a fall or a
 # jump far above this.
 MAX_METER_DELTA_KWH = 2.0
+#Een onbeschikbare boilerstatus (defrost of time-out van de warmtepomp-koppeling)
+#houdt een lopende run maximaal zo lang open voordat hij wordt afgerond.
+UNAVAILABLE_GRACE_MINUTES = 5
 
 # COP-tabel voor tapwater (temperatuur °C, COP)
 COP_TABLE = [

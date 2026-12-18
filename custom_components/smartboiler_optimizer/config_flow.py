@@ -71,6 +71,7 @@ SECTION_KEYS = (
 )
 
 CONF_CONFIRM_RESET_RUNS = "confirm_reset_runs"
+CONF_CONFIRM_RESET_LEARNED = "confirm_reset_learned"
 CONF_COP_YAML = "cop_yaml"
 
 
@@ -386,7 +387,7 @@ class SmartBoilerOptionsFlow(config_entries.OptionsFlow):
     """Change sensors and settings after setup."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
-        return self.async_show_menu(step_id="init", menu_options=["settings", "runs"])
+        return self.async_show_menu(step_id="init", menu_options=["settings", "runs", "learned"])
 
     async def async_step_settings(self, user_input: dict[str, Any] | None = None):
         defaults = self.config_entry.options or self.config_entry.data
@@ -434,4 +435,27 @@ class SmartBoilerOptionsFlow(config_entries.OptionsFlow):
                 }
             ),
             description_placeholders={"runs": runs},
+        )
+
+    async def async_step_learned(self, user_input: dict[str, Any] | None = None):
+        """Wis de geleerde tabellen, maar alleen na een expliciete bevestiging."""
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
+        if coordinator is None:
+            return self.async_abort(reason="not_loaded")
+
+        if user_input is not None:
+            if not user_input.get(CONF_CONFIRM_RESET_LEARNED):
+                return self.async_abort(reason="learned_kept")
+            await coordinator.async_reset_learning()
+            return self.async_abort(reason="learned_cleared")
+
+        rate, outdoor = coordinator._learning_bands()
+        return self.async_show_form(
+            step_id="learned",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_CONFIRM_RESET_LEARNED, default=False): selector.BooleanSelector(),
+                }
+            ),
+            description_placeholders={"rate": str(rate), "outdoor": str(outdoor)},
         )

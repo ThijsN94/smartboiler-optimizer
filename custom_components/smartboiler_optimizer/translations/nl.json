@@ -78,7 +78,8 @@
         "title": "SmartBoiler Optimizer",
         "menu_options": {
           "settings": "Instellingen",
-          "runs": "Onderhoud: opwarmruns wissen"
+          "runs": "Onderhoud: opwarmruns wissen",
+          "learned": "Onderhoud: leertabel wissen"
         }
       },
       "settings": {
@@ -172,12 +173,21 @@
         "data": {
           "confirm_reset_runs": "Ja, ik wil alle opwarmruns wissen"
         }
+      },
+      "learned": {
+        "title": "Leertabel wissen",
+        "description": "Je staat op het punt de geleerde tabellen te wissen: {rate} gemeten temperatuurbanden voor de opwarmsnelheid en {outdoor} banden voor de buitentemperatuur-factor. Daarna geldt weer de standaard (0,26 °C/min en factor 1,0). De opwarmruns en de COP-historie blijven staan. Dit kan niet ongedaan worden gemaakt.",
+        "data": {
+          "confirm_reset_learned": "Ja, ik wil de leertabel wissen"
+        }
       }
     },
     "abort": {
       "runs_cleared": "De opwarmruns zijn gewist. De geleerde opwarmsnelheid blijft staan.",
       "runs_kept": "Er is niets gewist; de opwarmruns zijn bewaard.",
-      "not_loaded": "De integratie is niet geladen. Probeer het later opnieuw."
+      "not_loaded": "De integratie is niet geladen. Probeer het later opnieuw.",
+      "learned_cleared": "De leertabel is gewist. De standaardwaarden gelden weer.",
+      "learned_kept": "Er is niets gewist; de leertabel is bewaard."
     },
     "error": {
       "too_few_points": "Vul minimaal twee rijen in, anders is er niets te interpoleren.",
