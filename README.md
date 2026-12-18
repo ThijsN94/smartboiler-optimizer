@@ -28,8 +28,9 @@ Home Assistant-integratie die bepaalt **wanneer je warmwaterboiler het goedkoops
 - Berekent het **startmoment** om de boiler op te warmen, zo dat de totale kosten voor de deadline het laagst zijn. Standaard is de deadline 07:00; die stel je zelf in.
 - Herberekent dat elke **5 minuten**, zodat het moment meebeweegt met nieuwe prijzen, weer en zon.
 - Kan de boiler **automatisch aan- en uitzetten** op het berekende moment. Dit staat standaard **uit**.
-- **Leert** de opwarmsnelheid en de COP uit de eigen opwarmruns, en gebruikt die zodra er genoeg runs zijn.
-- Kan een **backup-schakelaar** voor bijverwarming aansturen, op basis van de buitentemperatuur, alleen tijdens een run.
+- **Leert** de opwarmsnelheid en de COP uit de eigen opwarmruns, en gebruikt die zodra er genoeg runs zijn. Runs met tapwater of ontdooien (uitschieters) leren niet mee.
+- Kan een **backup-schakelaar** voor bijverwarming aansturen, op basis van de buitentemperatuur, alleen tijdens een run. De opwarmsnelheid wordt apart geleerd met en zonder bijverwarming.
+- Reserveert een **planmarge** op basis van hoe goed eerdere voorspellingen klopten.
 
 ## Vereisten
 
@@ -88,7 +89,7 @@ De instellingen zijn in secties verdeeld. Alles is later te wijzigen via **Inste
   - De drempel geldt alleen tijdens een run. Het eind van de run schakelt alleen als de integratie zelf tijdens die run de schakelaar heeft gewijzigd. Buiten een run laat de integratie de schakelaar met rust.
 
 **Leren en COP**
-- *Gemeten COP gebruiken in plaats van de COP-tabel*: als dit aanstaat en er zijn genoeg runs, wordt de COP uit de eigen metingen gebruikt.
+- *Gemeten COP gebruiken in plaats van de COP-tabel*: als dit aanstaat en er zijn genoeg runs, wordt de COP-tabel gekalibreerd op de eigen metingen (zie [Hoe werkt het?](#hoe-werkt-het)).
 
 **COP Tabel**
 - Eén regel per punt: `[buitentemperatuur in °C, COP]`, bijvoorbeeld `[5, 2.35]`.
@@ -105,6 +106,9 @@ De instellingen zijn in secties verdeeld. Alles is later te wijzigen via **Inste
 **Onderhoud: opwarmruns wissen**
 - Wist alle opgeslagen runs na een bevestiging. De geleerde opwarmsnelheid blijft staan.
 
+**Onderhoud: leertabel wissen**
+- Wist na een bevestiging de geleerde tabellen voor de opwarmsnelheid en de buitentemperatuurfactor. Daarna gelden weer de standaardwaarden (0,26 °C/min en factor 1,0). De opwarmruns en de COP-historie blijven staan.
+
 ## Entiteiten
 
 Alle entiteiten horen bij het apparaat **SmartBoiler Optimizer**.
@@ -112,13 +116,18 @@ Alle entiteiten horen bij het apparaat **SmartBoiler Optimizer**.
 | Entiteit | Wat het toont |
 |---|---|
 | **Boiler opwarmen om** | Het startmoment voor het opwarmen, als tijdstip. |
-| **Boiler opwarmen volgend blok** | Het startmoment voor het volgende blok. Blijft `unknown` tot de prijzen het hele venster tot de volgende deadline dekken. |
-| **Boiler opwarmduur** | De berekende opwarmduur in minuten, met als attributen de opwarmsnelheid, de buitentemperatuurfactor en de geleerde tabellen. |
+| **Boiler opwarmen volgend blok** | Het startmoment voor het volgende blok, met dezelfde attributen als het huidige blok (prijs, kosten, duur, blok, alternatieven). Blijft `unknown` tot de prijzen het hele venster tot de volgende deadline dekken. |
+| **Boiler opwarmduur** | De berekende opwarmduur in minuten. Attributen: de opwarmsnelheid, de buitentemperatuurfactor, de geleerde tabellen, `backupfactor`, `doeltemperatuur_effectief`, `plan_marge`, `voorspelling_nauwkeurigheid` en `uitschieter_runs`. |
 | **Huidige stroomprijs** | De huidige prijs in €/kWh. |
-| **Opwarmverwachting** | De kosten per kWh warmte van het huidige kwartier. Het attribuut `verwachting` bevat per kwartier de prijs (`p`), de zon (`z`), de temperatuur (`c`), de kosten (`k`) en of het kwartier in het opwarmblok valt (`b`). `huidige_stroomprijs` en `deadline` staan ook als attribuut. |
-| **Opwarmblok prijs / zon / COP / buitentemperatuur** | De waarden van het gekozen opwarmblok. |
-| **COP boiler** / **Gemeten COP boiler** | De COP uit de tabel of uit de eigen metingen. |
+| **Opwarmverwachting** | De kosten per kWh warmte van het huidige kwartier. Het attribuut `verwachting` bevat per kwartier de prijs (`p`), de zon (`z`), de temperatuur (`c`), de kosten (`k`), de COP (`cop`) en of het kwartier in het opwarmblok valt (`b`). Afgeronde kwartieren blijven bewaard, zodat de reeks loopt van deadline − 24 u tot de deadline. `huidige_stroomprijs` en `deadline` staan ook als attribuut. |
+| **Opwarmblok prijs / zon / COP / buitentemperatuur** | De waarden van het gekozen opwarmblok. *Opwarmblok zon* heeft het attribuut `overschot` met het zonne-overschot per kwartier (kWh). |
+| **COP kwartier** | De COP van het huidige kwartier. |
+| **Gemeten COP boiler** | De COP bij de huidige buitentemperatuur: de tabel-COP maal de gemeten kalibratiefactor. Attributen: `tabel_cop`, `kalibratiefactor`, `runs_gebruikt`, `factor_afgeleid` en `backup_stand`. |
 | **Opwarmruns verzameld** | Het aantal opgeslagen runs, bijvoorbeeld `3/50`. |
+| **Duur laatste opwarmrun** | De werkelijke duur van de laatste afgeronde run in minuten, met `start` en `eind`. |
+| **Boilertemperatuur** | De actuele gemiddelde temperatuur van de boilerprobes, met de doeltemperatuur. |
+| **Boilertemperatuur laatste run** | De gemiddelde boilertemperatuur tijdens de laatste afgeronde run. |
+| **Boilerstatus** | Of de boiler nu echt verwarmt, met de ruwe status als attribuut. |
 | **Status dynamische prijs / weer / zonneforecast** | `Beschikbaar`, `Fout` (met reden) of `Niet ingesteld`. |
 | **Herbereken boilertijd** (knop) | Wist het opgeslagen plan en berekent het startmoment opnieuw. |
 
@@ -126,11 +135,17 @@ Alle entiteiten horen bij het apparaat **SmartBoiler Optimizer**.
 
 **Startmoment.** Voor elk kwartier tot de deadline berekent de integratie de kosten van 1 kWh warmte: de prijs, verminderd met het zonaandeel, gedeeld door de COP. Daarna kiest hij het blok van de benodigde duur met de laagste gemiddelde kosten. Een nieuw startmoment wordt pas gekozen als het minstens 5% goedkoper is dan het huidige, zodat het moment niet heen en weer springt.
 
-**Opwarmduur.** De duur hangt af van de boilertemperatuur, de geleerde opwarmsnelheid per temperatuurband en de buitentemperatuur (als factor). Zolang er nog geen runs zijn, wordt een standaardsnelheid gebruikt.
+**Opwarmduur.** De duur hangt af van de boilertemperatuur, de geleerde opwarmsnelheid per temperatuurband en de buitentemperatuur (als factor). Zolang er nog geen runs zijn, wordt een standaardsnelheid gebruikt. Door de gemeten banden gaat een dalende fit: hoe warmer de boiler, hoe langzamer het opwarmen. De buitentemperatuurfactor stijgt met de buitentemperatuur en is genormaliseerd op 10 °C.
 
-**Leren.** Een run begint wanneer de energiemeter van de boiler stijgt en eindigt wanneer hij stilvalt. Uit de run worden de opwarmsnelheid per temperatuurband en de gemeten COP bepaald. Tappen van warm water wordt eruit gehaald. Een herstart van Home Assistant midden in een run verliest de run niet.
+**Twee leersporen voor de backup.** Naast de gecombineerde tabel leert de integratie apart met de backup-schakelaar aan (bijverwarming geblokkeerd) en uit (bijverwarming toegestaan). Een spoor telt per band pas mee vanaf 3 metingen. Tot die tijd geldt de gecombineerde tabel, voor "toegestaan" maal een gemeten backupfactor. Tijdens een run telt de werkelijke stand van de schakelaar; daarbuiten voorspelt de drempel welke stand bij het blok hoort.
 
-**Aansturing (optioneel).** Bij het startmoment zet de integratie de modus `Modus bij aan`; daarna `Modus bij uit`. Het einde van de run wordt bepaald door de boilerstatus of door de geschatte eindtijd. Is er geen `water_heater`, dan wordt de schakelaar gebruikt.
+**Doeltemperatuur en planmarge.** De boiler stopt op zijn eigen thermostaat, meestal net onder het ingestelde doel. De duur wordt daarom berekend naar de temperatuur waarop recente runs echt eindigden. De planning reserveert de berekende duur maal de P80 van (werkelijke duur / voorspelde duur) over recente runs, tussen 1,0 en 1,5. De sensor toont de berekende duur zelf.
+
+**Gemeten COP.** De COP-tabel bepaalt hoe de COP verandert met de buitentemperatuur; de eigen runs bepalen het niveau. COP = tabel-COP × kalibratiefactor, met als factor de mediaan van (gemeten COP / tabel-COP) over de laatste 20 runs met dezelfde backupstand. Runs met een stijging van minder dan 12 °C tellen niet mee.
+
+**Leren.** Een run volgt de boilerstatus: zolang die verwarmen meldt, lopen de run en het leren door, ook als de energiemeter even niets meldt (bijvoorbeeld bij ontdooien). Is de status tijdelijk onbeschikbaar, dan blijft een lopende run nog 5 minuten open. Pas als de run klaar is, wordt er geleerd. Een run met een veel lagere COP dan recente runs (tapwater, ontdooien) is een uitschieter en leert niet mee. Tappen van warm water wordt eruit gehaald. Komt de energiemeter terug na een onderbreking, dan telt het opgelopen verbruik bij dezelfde run; bij een echte meterreset wordt de run afgebroken. Een herstart van Home Assistant midden in een run verliest de run niet.
+
+**Aansturing (optioneel).** Bij het startmoment zet de integratie de modus `Modus bij aan`; daarna `Modus bij uit`. De boiler stopt op zijn eigen thermostaat: het einde van de run volgt uit de boilerstatus, met een vangnet van 3 uur per run. Zonder boilerstatus eindigt de run zodra de doeltemperatuur is bereikt. Is er geen `water_heater`, dan wordt de schakelaar gebruikt. Het terugzetten van de backup-schakelaar aan het eind van de run wordt na enkele seconden gecontroleerd en zo nodig herhaald, omdat een Zigbee-relais een commando kan missen.
 
 ## Problemen oplossen
 
@@ -176,8 +191,9 @@ MIT. Zie [LICENSE](LICENSE).
 - Calculates the **start moment** for heating the boiler, so that the total cost before the deadline is lowest. The default deadline is 07:00; you set your own.
 - Recalculates that **every 5 minutes**, so the moment follows new prices, weather and sun.
 - Can **turn the boiler on and off automatically** at the calculated moment. This is **off** by default.
-- **Learns** the heat-up rate and the COP from its own heat-up runs, and uses them once there are enough runs.
-- Can drive a **backup switch** for auxiliary heating, based on the outdoor temperature, only during a run.
+- **Learns** the heat-up rate and the COP from its own heat-up runs, and uses them once there are enough runs. Runs with hot-water draw-off or defrost (outliers) are not learned from.
+- Can drive a **backup switch** for auxiliary heating, based on the outdoor temperature, only during a run. The heat-up rate is learned separately with and without auxiliary heating.
+- Reserves a **planning margin** based on how well earlier predictions matched.
 
 ## Requirements {#requirements-en}
 
@@ -216,13 +232,15 @@ The settings are split into sections. You can change everything later via **Sett
 - **Off > On**: exactly the opposite.
 - The threshold only applies during a run. The end of the run only switches if the integration changed the switch during that run.
 
-**Learning and COP**: *Use measured COP instead of the COP table*.
+**Learning and COP**: *Use measured COP instead of the COP table* (the COP table is then calibrated on the own runs; see [How does it work?](#how-does-it-work-en)).
 
 **COP table**: one point per line, `[outdoor temperature in °C, COP]`, for example `[5, 2.35]`. Between two points the integration interpolates linearly. Outside the range the nearest point applies. At least two points, each temperature once; sorted when you save. Used only when measured COP is off or not yet available.
 
 **Calculation switches** (at the top of the settings, default on): *Use dynamic price*, *Use weather (COP)* (off = COP fixed at 2.5) and *Use solar surplus*.
 
 **Maintenance: clear heat-up runs**: removes all saved runs after confirmation; the learned rate is kept.
+
+**Maintenance: clear learned table**: removes the learned heat-up rate and outdoor-temperature tables after confirmation. The defaults apply again (0.26 °C/min and factor 1.0); the runs and COP history are kept.
 
 ## Entities {#entities-en}
 
@@ -231,13 +249,18 @@ All entities belong to the device **SmartBoiler Optimizer**.
 | Entity | What it shows |
 |---|---|
 | **Boiler opwarmen om** (Boiler start) | The start moment for heating, as a time. |
-| **Boiler opwarmen volgend blok** (next block) | The start moment of the next block. Stays `unknown` until the prices cover the whole window to the next deadline. |
-| **Boiler opwarmduur** (heat-up duration) | The calculated heat-up duration in minutes, with the rate and the learned tables as attributes. |
+| **Boiler opwarmen volgend blok** (next block) | The start moment of the next block, with the same attributes as the current block (price, cost, duration, block, alternatives). Stays `unknown` until the prices cover the whole window to the next deadline. |
+| **Boiler opwarmduur** (heat-up duration) | The calculated heat-up duration in minutes. Attributes: the rate, the outdoor factor, the learned tables, `backupfactor`, `doeltemperatuur_effectief` (effective target), `plan_marge` (planning margin), `voorspelling_nauwkeurigheid` (prediction accuracy) and `uitschieter_runs` (outlier runs). |
 | **Huidige stroomprijs** (current price) | The current price in €/kWh. |
-| **Opwarmverwachting** (heat-up forecast) | The cost per kWh of heat for the current quarter hour. The attribute `verwachting` lists per quarter hour the price (`p`), solar (`z`), temperature (`c`), cost (`k`) and whether it falls in the heating block (`b`). |
-| **Opwarmblok prijs / zon / COP / buitentemperatuur** | Values of the chosen heating block. |
-| **COP boiler** / **Gemeten COP boiler** | The COP from the table or from the own measurements. |
+| **Opwarmverwachting** (heat-up forecast) | The cost per kWh of heat for the current quarter hour. The attribute `verwachting` lists per quarter hour the price (`p`), solar (`z`), temperature (`c`), cost (`k`), COP (`cop`) and whether it falls in the heating block (`b`). Past quarter hours are kept, so the series runs from deadline − 24 h to the deadline. |
+| **Opwarmblok prijs / zon / COP / buitentemperatuur** | Values of the chosen heating block. *Opwarmblok zon* has the attribute `overschot` with the solar surplus per quarter hour (kWh). |
+| **COP kwartier** (quarter-hour COP) | The COP of the current quarter hour. |
+| **Gemeten COP boiler** (measured COP) | The COP at the current outdoor temperature: the table COP times the measured calibration factor. Attributes: `tabel_cop`, `kalibratiefactor`, `runs_gebruikt`, `factor_afgeleid` and `backup_stand`. |
 | **Opwarmruns verzameld** | The number of saved runs, for example `3/50`. |
+| **Duur laatste opwarmrun** (last run duration) | The actual duration of the last finished run in minutes, with `start` and `eind` (end). |
+| **Boilertemperatuur** (boiler temperature) | The current mean temperature of the boiler probes, with the target temperature. |
+| **Boilertemperatuur laatste run** (last run temperature) | The mean boiler temperature during the last finished run. |
+| **Boilerstatus** (boiler status) | Whether the boiler is actually heating now, with the raw status as an attribute. |
 | **Status dynamische prijs / weer / zonneforecast** | `Beschikbaar` (available), `Fout` (error, with reason) or `Niet ingesteld` (not configured). |
 | **Herbereken boilertijd** (button) | Clears the saved plan and recalculates the start moment. |
 
@@ -245,11 +268,17 @@ All entities belong to the device **SmartBoiler Optimizer**.
 
 **Start moment.** For each quarter hour until the deadline, the integration calculates the cost of 1 kWh of heat: the price, reduced by the solar share, divided by the COP. It then picks the block of the required length with the lowest average cost. A new start moment is only chosen if it is at least 5% cheaper than the current one, so the moment does not jump around.
 
-**Heat-up duration.** It depends on the boiler temperature, the learned heat-up rate per temperature band, and the outdoor temperature as a factor. Until there are runs, a default rate is used.
+**Heat-up duration.** It depends on the boiler temperature, the learned heat-up rate per temperature band, and the outdoor temperature as a factor. Until there are runs, a default rate is used. A decreasing fit runs through the measured bands: the warmer the boiler, the slower it heats. The outdoor factor rises with the outdoor temperature and is normalised to 10 °C.
 
-**Learning.** A run starts when the boiler's energy meter rises and ends when it stops. From each run the heat-up rate per temperature band and the measured COP are derived. Hot water drawn off is removed from the calculation. A Home Assistant restart in the middle of a run does not lose the run.
+**Two learning tracks for the backup.** Besides the combined table, the integration learns separately with the backup switch on (auxiliary heating blocked) and off (allowed). A track is only used per band once it has 3 samples; until then the combined table applies, for "allowed" times a measured backup factor. During a run the actual switch state counts; outside a run the threshold predicts the state for the block.
 
-**Control (optional).** At the start moment the integration sets *Mode when on*; afterwards *Mode when off*. The end of the run is detected from the boiler status or the estimated end time. Without a `water_heater`, the switch is used.
+**Target and planning margin.** The boiler stops on its own thermostat, usually just below the set target. The duration is therefore calculated to the temperature at which recent runs actually ended. The planning reserves the calculated duration times the P80 of (actual / predicted duration) over recent runs, between 1.0 and 1.5. The sensor shows the calculated duration itself.
+
+**Measured COP.** The COP table gives how the COP changes with the outdoor temperature; the own runs give the level. COP = table COP × calibration factor, where the factor is the median of (measured COP / table COP) over the last 20 runs with the same backup state. Runs with a rise of less than 12 °C are not counted.
+
+**Learning.** A run follows the boiler status: while it reports heating, the run and the learning continue, even if the energy meter briefly reports nothing (for example during defrost). If the status is temporarily unavailable, a running run is kept open for 5 more minutes. Learning only happens once the run has finished. A run with a much lower COP than recent runs (draw-off, defrost) is an outlier and is not learned from. Hot water drawn off is removed from the calculation. If the energy meter comes back after an interruption, the consumption counts towards the same run; a real meter reset aborts the run. A Home Assistant restart in the middle of a run does not lose the run.
+
+**Control (optional).** At the start moment the integration sets *Mode when on*; afterwards *Mode when off*. The boiler stops on its own thermostat: the end of the run follows from the boiler status, with a safety limit of 3 hours per run. Without a boiler status, the run ends once the target temperature is reached. Without a `water_heater`, the switch is used. Switching the backup switch back at the end of the run is checked after a few seconds and repeated if needed, because a Zigbee relay can miss a command.
 
 ## Troubleshooting {#troubleshooting-en}
 
